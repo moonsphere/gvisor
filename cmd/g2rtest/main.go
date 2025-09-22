@@ -2,15 +2,18 @@
 
 package main
 
+/*
+#cgo linux LDFLAGS: -L${SRCDIR}/../../g2rtest/target/debug -lg2rtest -lpthread -ldl
+int g2r_server_start(const int* req_fds, const int* resp_fds);
+void g2r_server_stop();
+*/
+import "C"
+
 import (
 	"fmt"
 	"log"
 	"math"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -131,64 +134,26 @@ func cleanupMappedQueue(mq *mappedQueue) {
 	_ = mq.event.Close()
 }
 
-func dupForChild(fd int) (*os.File, int, error) {
-	dup, err := unix.Dup(fd)
-	if err != nil {
-		return nil, 0, err
+func startRustServer(reqCfg, respCfg sharedmem.QueueConfig) error {
+	req := [5]C.int{
+		C.int(reqCfg.DataFD),
+		C.int(reqCfg.EventFD.FD()),
+		C.int(reqCfg.TxPipeFD),
+		C.int(reqCfg.RxPipeFD),
+		C.int(reqCfg.SharedDataFD),
 	}
-	return os.NewFile(uintptr(dup), fmt.Sprintf("fd-%d", dup)), dup, nil
-}
-
-func launchRust(binPath string, reqCfg sharedmem.QueueConfig, respCfg sharedmem.QueueConfig) (*exec.Cmd, error) {
-	all := []int{
-		reqCfg.DataFD, reqCfg.EventFD.FD(), reqCfg.TxPipeFD, reqCfg.RxPipeFD, reqCfg.SharedDataFD,
-		respCfg.DataFD, respCfg.EventFD.FD(), respCfg.TxPipeFD, respCfg.RxPipeFD, respCfg.SharedDataFD,
+	resp := [5]C.int{
+		C.int(respCfg.DataFD),
+		C.int(respCfg.EventFD.FD()),
+		C.int(respCfg.TxPipeFD),
+		C.int(respCfg.RxPipeFD),
+		C.int(respCfg.SharedDataFD),
 	}
-
-	extra := make([]*os.File, 0, len(all))
-	for _, fd := range all {
-		f, _, err := dupForChild(fd)
-		if err != nil {
-			for _, ef := range extra {
-				ef.Close()
-			}
-			return nil, fmt.Errorf("dup fd %d: %w", fd, err)
-		}
-		extra = append(extra, f)
+	rc := C.g2r_server_start(&req[0], &resp[0])
+	if rc != 0 {
+		return fmt.Errorf("g2r_server_start failed: %d", int(rc))
 	}
-
-	reqStr := make([]string, 0, 5)
-	respStr := make([]string, 0, 5)
-	for i := 0; i < 5; i++ {
-		reqStr = append(reqStr, fmt.Sprintf("%d", 3+i))
-	}
-	for i := 5; i < 10; i++ {
-		respStr = append(respStr, fmt.Sprintf("%d", 3+i))
-	}
-
-	cmd := exec.Command(binPath)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.ExtraFiles = extra
-	cmd.Env = append(os.Environ(),
-		fmt.Sprintf("G2R_REQ_FDS=%s", strings.Join(reqStr, ",")),
-		fmt.Sprintf("G2R_RESP_FDS=%s", strings.Join(respStr, ",")),
-	)
-
-	if err := cmd.Start(); err != nil {
-		for _, ef := range extra {
-			ef.Close()
-		}
-		return nil, err
-	}
-	for _, ef := range extra {
-		ef.Close()
-	}
-
-	go func() {
-		_ = cmd.Wait()
-	}()
-	return cmd, nil
+	return nil
 }
 
 func sendRequest(tx *queue.Tx, mq *mappedQueue, offset *uint64, id uint64, payload []byte) error {
@@ -259,10 +224,6 @@ func postResponseBuffers(rx *queue.Rx, mq *mappedQueue) error {
 }
 
 func main() {
-	if runtime.GOOS != "linux" {
-		log.Fatal("g2rtest requires Linux")
-	}
-
 	qp, err := sharedmem.NewQueuePair(sharedmem.QueueOptions{})
 	if err != nil {
 		log.Fatalf("queue pair: %v", err)
@@ -288,12 +249,10 @@ func main() {
 		log.Fatalf("post buffers: %v", err)
 	}
 
-	rustBin := filepath.Join("g2rtest", "target", "debug", "g2rtest")
-	cmd, err := launchRust(rustBin, reqCfg, respCfg)
-	if err != nil {
-		log.Fatalf("launch rust: %v", err)
+	if err := startRustServer(reqCfg, respCfg); err != nil {
+		log.Fatalf("start rust server: %v", err)
 	}
-	defer func() { _ = cmd.Process.Kill() }()
+	defer C.g2r_server_stop()
 
 	var dataOffset uint64
 	scratch := make([]queue.RxBuffer, 0, 8)

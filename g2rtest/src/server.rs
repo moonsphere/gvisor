@@ -1,7 +1,6 @@
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nix::sys::eventfd::EventFd;
@@ -10,7 +9,8 @@ use nix::unistd::close;
 use crate::pipe::{Rx, RxSlice, Tx};
 use crate::queue::{
     decode_rx_buffer_header, decode_tx_buffer_header, decode_tx_packet_header,
-    encode_rx_completion_buffer, encode_rx_completion_header, rx_completion_size, RxBufferDescriptor,
+    encode_rx_completion_buffer, encode_rx_completion_header, rx_completion_size,
+    RxBufferDescriptor,
 };
 use crate::shm::{map_fd, MappedRegion};
 
@@ -123,26 +123,34 @@ impl RequestQueue {
         Ok(())
     }
 
-    fn receive(&self) -> Result<RequestMessage> {
+    fn receive(&self, stop: &AtomicBool) -> Result<Option<RequestMessage>> {
         let mut rx = self.packet_pipe.lock().unwrap();
         if let Some(slice) = rx.pull() {
             let msg = self.decode_message(slice)?;
             rx.flush();
-            return Ok(msg);
+            return Ok(Some(msg));
         }
         drop(rx);
         self.enable_notification();
         loop {
+            if stop.load(Ordering::SeqCst) {
+                self.disable_notification();
+                return Ok(None);
+            }
             let mut rx = self.packet_pipe.lock().unwrap();
             if let Some(slice) = rx.pull() {
                 self.disable_notification();
                 let msg = self.decode_message(slice)?;
                 rx.flush();
-                return Ok(msg);
+                return Ok(Some(msg));
             }
             drop(rx);
             self.wait_for_packets()?;
         }
+    }
+
+    fn wake(&self) {
+        let _ = self.event_fd.write(1);
     }
 
     fn decode_message(&self, slice: RxSlice) -> Result<RequestMessage> {
@@ -291,25 +299,28 @@ impl SharedMemServer {
         })
     }
 
-    pub async fn run(self: Arc<Self>) -> Result<()> {
-        loop {
-            let msg = self.requests.receive()?;
-            let server = Arc::clone(&self);
-            tokio::spawn(async move {
-                if let Err(e) = server.handle_request(msg).await {
-                    eprintln!("request handling error: {e:?}");
+    pub fn serve(&self, stop: &AtomicBool) -> Result<()> {
+        while !stop.load(Ordering::SeqCst) {
+            match self.requests.receive(stop)? {
+                Some(msg) => {
+                    if let Err(err) = self.handle_request(msg) {
+                        eprintln!("request handling error: {err:?}");
+                    }
                 }
-            });
+                None => break,
+            }
         }
-        #[allow(unreachable_code)]
         Ok(())
     }
 
-    async fn handle_request(self: Arc<Self>, msg: RequestMessage) -> Result<()> {
+    fn handle_request(&self, msg: RequestMessage) -> Result<()> {
         let input = String::from_utf8(msg.payload).unwrap_or_else(|_| "<invalid utf8>".into());
-        let response_text = format!("{}|rust async handled: {input}", msg.id);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response_text = format!("{}|rust handled: {input}", msg.id);
         self.responses.transmit(response_text.as_bytes())?;
         Ok(())
+    }
+
+    pub fn wake(&self) {
+        self.requests.wake();
     }
 }
