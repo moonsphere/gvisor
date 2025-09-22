@@ -1,0 +1,10 @@
+[package]
+name = "g2rtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+nix = { version = "0.27", default-features = false, features = ["event", "fs", "mman"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
